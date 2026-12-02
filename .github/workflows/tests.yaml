@@ -1,18 +1,23 @@
 name: Linting
 
 on:
+  pull_request:
   push:
     branches:
       - main
       - master
     paths:
       - "custom_components/**"
-      - ".github/workflows/tests.yaml"
+      - ".github/workflows/**"
       - ".github/workflows/constraints.txt"
       - ".github/pre-commit.yml"
       - "hacs.json"
       - "requirements.txt"
+      - "requirements_test.txt"
+      - "pytest.ini"
       - "README.md"
+      - "fetch_brunata_data.py"
+      - "tests/**"
 
 env:
   DEFAULT_PYTHON: 3.12
@@ -27,10 +32,10 @@ jobs:
     name: Pre-commit
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4.2.2
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Python ${{ env.DEFAULT_PYTHON }}
-        uses: actions/setup-python@v5.3.0
+        uses: actions/setup-python@v7.0.0
         with:
           python-version: ${{ env.DEFAULT_PYTHON }}
 
@@ -52,42 +57,62 @@ jobs:
     name: HACS
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4.2.2
+        uses: actions/checkout@v7.0.1
 
       - name: HACS validation
         uses: hacs/action@22.5.0
         with:
           category: "integration"
-          ignore: brands
 
   hassfest:
     runs-on: "ubuntu-latest"
     name: Hassfest
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4.2.2
+        uses: actions/checkout@v7.0.1
 
       - name: Hassfest validation
         uses: home-assistant/actions/hassfest@master
-  # tests:
-  #   runs-on: "ubuntu-latest"
-  #   name: Run tests
-  #   steps:
-  #     - name: Check out code from GitHub
-  #       uses: "actions/checkout@v4.1.7"
-  #     - name: Setup Python ${{ env.DEFAULT_PYTHON }}
-  #       uses: "actions/setup-python@v5.1.1"
-  #       with:
-  #         python-version: ${{ env.DEFAULT_PYTHON }}
-  #     - name: Install requirements
-  #       run: |
-  #         pip install --constraint=.github/workflows/constraints.txt pip
-  #         pip install -r requirements.txt
-  #     - name: Tests suite
-  #       run: |
-  #         pytest \
-  #           --timeout=9 \
-  #           --durations=10 \
-  #           -n auto \
-  #           -p no:sugar \
-  #           tests
+
+  tests:
+    runs-on: "ubuntu-latest"
+    name: Unit tests
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7.0.1
+      - name: Set up Python ${{ env.DEFAULT_PYTHON }}
+        uses: actions/setup-python@v7.0.0
+        with:
+          python-version: ${{ env.DEFAULT_PYTHON }}
+      - name: Install requirements
+        run: pip install --requirement requirements.txt
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+  frontend-tests:
+    runs-on: "ubuntu-latest"
+    name: Frontend tests
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7.0.1
+      - name: Set up Node.js
+        uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 24
+      - name: Run frontend tests
+        run: node --test tests/*.test.mjs
+
+  home-assistant-tests:
+    runs-on: "ubuntu-latest"
+    name: Home Assistant runtime tests
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7.0.1
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Install Home Assistant test harness
+        run: pip install --requirement requirements_test.txt
+      - name: Run Home Assistant runtime tests
+        run: pytest -q ha_tests

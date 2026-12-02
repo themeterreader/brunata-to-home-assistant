@@ -1,0 +1,76 @@
+# Changelog
+
+All notable changes are documented here. Stable releases use `vX.Y.Z`; beta
+releases use `vX.Y.Z-beta.N` and are published as GitHub prereleases.
+
+## Unreleased
+
+## 1.0.40 - 2026-10-31
+
+### Changed
+
+- Added explicit support for the probatio validation engine used by Home
+  Assistant 2026.11.0b1, retaining voluptuous compatibility for older cores.
+- Pass the config entry explicitly to modern data coordinators so polling and
+  shutdown follow the entry lifecycle; retain the legacy constructor fallback.
+- Removed the deprecated config-flow connection class; the manifest continues
+  to declare the integration as cloud polling.
+- Added pinned Python 3.14 / Home Assistant 2026.11.0b1 compatibility checks for
+  forms, panel schemas and permissions, actions, polling, and HTTP asset routes.
+  Release publication now requires these checks to pass.
+
+### Verification limitations
+
+- Beta API checks use the installed core directly because the current external
+  pytest harness targets stable Home Assistant. Full config-entry smoke tests
+  continue to run against the minimum supported core. Live Brunata login and
+  beta browser rendering are not covered by these automated checks.
+
+## 1.0.39 - 2026-10-31
+
+### Fixed
+
+- Restored the compatible `josepy<2` bound for the pinned Home Assistant test
+  harness and made its runtime smoke test independent of the current date.
+- Failed or malformed meter discovery now fails the coordinator update instead
+  of publishing an empty, apparently healthy meter list.
+- Cumulative aggregate totals remain unknown when a source reading and its
+  historical fallback are both missing, preventing false counter resets.
+- Reports reject stale period anchors and counter resets within a period.
+  The panel no longer treats missing readings as zero or partial reports as
+  complete totals, and hides budgets when monthly history is unavailable.
+- Protected external text fields against spreadsheet formulas in action,
+  panel, and standalone CSV exports, including whitespace/control prefixes.
+
+## 1.0.38 - 2026-08-28
+
+### Added
+
+- Weekly, monthly, and yearly comparison reports with explicit insufficient-history states.
+- Monthly water and heating budgets in the administrator panel.
+- Chart date filters, 7/14/30-day zoom, and CSV download.
+- `brunata_online.refresh`, `brunata_online.generate_report`, and
+  `brunata_online.export_csv` Home Assistant actions.
+- Aggregate cumulative heating-energy sensor for the Energy dashboard when
+  physical kWh meters are available.
+- Home Assistant runtime smoke-test job and expanded privacy-safe diagnostics.
+
+### Changed
+
+- GitHub prerelease tags no longer replace the latest stable release.
+- Reduced startup latency by fetching bounded meter-date candidates concurrently.
+- Initial coordinator failures now use Home Assistant's standard retry lifecycle.
+
+### Fixed
+
+- Prevented long sequential meter discovery from causing config-entry setup to be
+  cancelled before Brunata Online responded.
+- Pinned the Home Assistant test harness to a compatible `josepy` major version.
+- Fixed Home Assistant action schemas and rolling energy sensor state classes.
+- Removed accidentally committed Playwright runtime artifacts.
+
+## 1.0.36 - 2026-08-28
+
+- Hardened numeric readings and CLI selection against invalid/non-finite data.
+- Improved panel reload behavior, focus visibility, and status semantics.
+- Updated CI actions and dependency validation.

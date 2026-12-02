@@ -7,9 +7,12 @@ import logging
 
 from aiohttp import ClientError
 from homeassistant import config_entries
-from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-import voluptuous as vol
+
+try:
+    import probatio as vol
+except ImportError:  # Home Assistant versions before the schema migration.
+    import voluptuous as vol
 
 from .api import BrunataAuthError, BrunataConnectionError, BrunataOnlineClient
 from .const import CONF_PASSWORD, CONF_USERNAME, DOMAIN
@@ -20,8 +23,7 @@ _LOGGER = logging.getLogger(__name__)
 class BrunataOnlineConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Brunata Online."""
 
-    VERSION = 1
-    CONNECTION_CLASS = config_entries.CONN_CLASS_CLOUD_POLL
+    VERSION = 2
 
     async def async_step_user(self, user_input: dict | None = None):
         errors: dict[str, str] = {}
@@ -71,17 +73,36 @@ class BrunataOnlineConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             _LOGGER.exception("Unexpected Brunata validation error: %s", err)
             return "unknown"
 
-    @staticmethod
-    @callback
-    def async_get_options_flow(config_entry):
-        return BrunataOptionsFlow(config_entry)
+    async def async_step_reauth(self, entry_data: dict[str, str]):
+        """Start reauthentication for an existing Brunata account."""
+        del entry_data
+        self._reauth_entry = self.hass.config_entries.async_get_entry(
+            self.context["entry_id"]
+        )
+        if self._reauth_entry is None:
+            return self.async_abort(reason="unknown")
+        return await self.async_step_reauth_confirm()
 
+    async def async_step_reauth_confirm(self, user_input: dict | None = None):
+        """Validate and store a replacement password."""
+        errors: dict[str, str] = {}
+        username = self._reauth_entry.data[CONF_USERNAME]
 
-class BrunataOptionsFlow(config_entries.OptionsFlow):
-    """No options yet."""
+        if user_input is not None:
+            password = user_input[CONF_PASSWORD]
+            result = await self._test_credentials(username, password)
+            if result == "ok":
+                updated_data = dict(self._reauth_entry.data)
+                updated_data[CONF_PASSWORD] = password
+                return self.async_update_reload_and_abort(
+                    self._reauth_entry,
+                    data=updated_data,
+                )
+            errors["base"] = result
 
-    def __init__(self, config_entry) -> None:
-        self.config_entry = config_entry
-
-    async def async_step_init(self, user_input=None):
-        return self.async_create_entry(title="", data={})
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
+            errors=errors,
+            description_placeholders={"username": username},
+        )

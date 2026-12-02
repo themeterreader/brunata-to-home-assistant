@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+import hashlib
+import html
 import re
 import secrets
 import time
@@ -14,18 +17,21 @@ import urllib.parse
 from aiohttp import ClientError, ClientResponseError, ClientSession, ClientTimeout
 import requests
 
+from .number import parse_finite_number
+
 BASE_URL = "https://online.brunata.com"
-API_BASE_URL = f"{BASE_URL}/online-webservice/v1/rest"
+API_BASE_URL = f"{BASE_URL}/online-webservice/v2/rest"
 AUTH_BASE_URL = f"{BASE_URL}/online-auth-webservice/v1/rest"
 
-OAUTH2_PROFILE = "B2C_1_signin_username"
-AUTHN_URL = (
-    "https://brunatab2cprod.b2clogin.com/"
-    f"brunatab2cprod.onmicrosoft.com/{OAUTH2_PROFILE}"
-)
+# Brunata migrated its identity provider from Azure AD B2C to Keycloak
+# (realm "online-prod") around 2026-05. Authentication now goes through the
+# standard Keycloak authorization-code + PKCE flow.
+KEYCLOAK_REALM_URL = f"{BASE_URL}/iam/realms/online-prod"
+KEYCLOAK_AUTH_URL = f"{KEYCLOAK_REALM_URL}/protocol/openid-connect/auth"
 
-CLIENT_ID = "e1d10965-78dc-4051-a1e5-251483e74d03"
-REDIRECT_URI = f"{BASE_URL}/auth-response"
+CLIENT_ID = "82770188-c92e-4d16-927d-a15c472eda55"
+REDIRECT_URI = f"{BASE_URL}/mybrunata/auth-redirect"
+OAUTH_SCOPE = "openid offline_access"
 
 DEFAULT_HEADERS: dict[str, str] = {
     "User-Agent": (
@@ -45,9 +51,10 @@ RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 MAX_API_ATTEMPTS = 3
 AUTH_REQUEST_TIMEOUT: tuple[int, int] = (30, 90)
 AUTH_MAX_ATTEMPTS = 3
-HISTORY_DAYS_BACK = 30
+HISTORY_DAYS_BACK = 62
 HISTORY_REFRESH_INTERVAL = timedelta(hours=12)
 MAX_HISTORY_PARALLEL_REQUESTS = 4
+MAX_METER_PARALLEL_REQUESTS = 4
 
 
 class BrunataAuthError(Exception):
@@ -112,7 +119,7 @@ class BrunataOnlineClient:
         try:
             meter_history_30d, meter_history_meta = await asyncio.wait_for(
                 self._get_meter_history_30d(filtered),
-                timeout=25,
+                timeout=45,
             )
         except (TimeoutError, asyncio.TimeoutError):
             meter_history_meta.update(
@@ -122,6 +129,8 @@ class BrunataOnlineClient:
             meter_history_meta.update(
                 {"error": type(err).__name__, "reason": "history_fetch_failed"}
             )
+
+        self._apply_history_fallbacks(filtered, meter_history_30d)
 
         return {
             "fetched_at": datetime.now(timezone.utc).isoformat(),
@@ -156,56 +165,107 @@ class BrunataOnlineClient:
         ]
 
         best_date: str | None = None
-        best_rows: list[dict[str, Any]] = []
-        best_score = (-1, -1, -1)
+        best_rows_by_meter: dict[str, tuple[tuple[int, str, str], dict[str, Any]]] = {}
 
-        for startdate in candidates:
+        semaphore = asyncio.Semaphore(MAX_METER_PARALLEL_REQUESTS)
+
+        async def fetch_candidate(
+            startdate: str,
+        ) -> tuple[str, Any, Exception | None]:
             try:
-                rows = await self._api_get_json(
-                    "/consumer/meters",
-                    params={"startdate": startdate},
-                    timeout=METER_REQUEST_TIMEOUT,
-                    max_attempts=1,
-                )
-                if not isinstance(rows, list):
-                    attempts.append(
-                        {
-                            "startdate": startdate,
-                            "status": "ok_non_list",
-                            "rows": 0,
-                            "non_null": 0,
-                        }
+                async with semaphore:
+                    rows = await self._api_get_json(
+                        "/consumer/meters",
+                        params={"startdate": startdate},
+                        timeout=METER_REQUEST_TIMEOUT,
+                        max_attempts=1,
                     )
-                    continue
-
-                non_null = self._count_non_null_readings(rows)
-                row_count = len(rows)
-                attempts.append(
-                    {
-                        "startdate": startdate,
-                        "status": "ok",
-                        "rows": row_count,
-                        "non_null": non_null,
-                    }
-                )
-
-                score = (non_null, row_count, startdate)
-                if score > best_score:
-                    best_score = score
-                    best_date = startdate
-                    best_rows = rows
+                return startdate, rows, None
             except Exception as err:  # pylint: disable=broad-except
+                return startdate, None, err
+
+        results = await asyncio.gather(
+            *(fetch_candidate(startdate) for startdate in candidates)
+        )
+
+        if not any(isinstance(rows, list) for _, rows, _ in results):
+            auth_error = next(
+                (
+                    error
+                    for _, _, error in results
+                    if isinstance(error, BrunataAuthError)
+                ),
+                None,
+            )
+            if auth_error is not None:
+                raise auth_error
+            raise BrunataConnectionError("No usable meter response from Brunata")
+
+        for startdate, rows, error in results:
+            if error is not None:
                 attempts.append(
                     {
                         "startdate": startdate,
                         "status": "error",
-                        "error": str(err),
+                        "error": str(error),
                     }
                 )
+                continue
+
+            if not isinstance(rows, list):
+                attempts.append(
+                    {
+                        "startdate": startdate,
+                        "status": "ok_non_list",
+                        "rows": 0,
+                        "non_null": 0,
+                    }
+                )
+                continue
+
+            non_null = self._count_non_null_readings(rows)
+            row_count = len(rows)
+            attempts.append(
+                {
+                    "startdate": startdate,
+                    "status": "ok",
+                    "rows": row_count,
+                    "non_null": non_null,
+                }
+            )
+
+            # Brunata returns the first reading on/after ``startdate``.
+            # Different meter types report on different schedules, so a
+            # single response date can contain a fresh hot-water value but
+            # an older (or empty) cold-water value. Select the newest usable
+            # row independently for every meter instead of choosing one
+            # whole response for all meters.
+            best_date = max(best_date or startdate, startdate)
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                meter_key = self._meter_history_key(row)
+                if not meter_key:
+                    continue
+                reading = row.get("reading")
+                value_is_valid = int(
+                    isinstance(reading, dict)
+                    and _to_float(reading.get("value")) is not None
+                )
+                reading_date = (
+                    str(reading.get("readingDate") or "")
+                    if isinstance(reading, dict)
+                    else ""
+                )
+                score = (value_is_valid, reading_date, startdate)
+                existing = best_rows_by_meter.get(meter_key)
+                if existing is None or score > existing[0]:
+                    best_rows_by_meter[meter_key] = (score, row)
 
         if best_date:
             self._best_startdate = best_date
 
+        best_rows = [item[1] for item in best_rows_by_meter.values()]
         return best_date, best_rows, attempts
 
     async def _get_meter_history_30d(
@@ -236,6 +296,15 @@ class BrunataOnlineClient:
             (now_utc - timedelta(days=offset)).date()
             for offset in range(HISTORY_DAYS_BACK, -1, -1)
         ]
+        # A dismounted transmitter's final value remains part of the physical
+        # meter total even after its date falls outside the rolling history
+        # window. Re-query that event day so the baseline also survives restarts.
+        for row in current_rows:
+            meter = row.get("meter") if isinstance(row.get("meter"), dict) else {}
+            dismounted_date = _to_date(meter.get("dismountedDate"))
+            if dismounted_date is not None and dismounted_date <= now_utc.date():
+                day_values.append(dismounted_date)
+        day_values = sorted(set(day_values))
         startdate_suffixes = self._history_startdate_suffixes()
         semaphore = asyncio.Semaphore(MAX_HISTORY_PARALLEL_REQUESTS)
 
@@ -306,6 +375,29 @@ class BrunataOnlineClient:
         history: dict[str, list[dict[str, Any]]] = {}
         for meter_key, by_day in meter_daily.items():
             history[meter_key] = [by_day[day] for day in sorted(by_day.keys())]
+
+        # Preserve valid cached days when only part of a refresh succeeds. The
+        # final reading of a dismounted transmitter may be the baseline for its
+        # replacement, so losing it would make the aggregate total decrease.
+        requested_days = {day.isoformat() for day in day_values}
+        if failed_days and self._history_cache:
+            for meter_key, cached_points in self._history_cache.items():
+                by_day = {
+                    str(point.get("date")): point
+                    for point in cached_points
+                    if isinstance(point, dict)
+                    and str(point.get("date")) in requested_days
+                }
+                by_day.update(
+                    {
+                        str(point.get("date")): point
+                        for point in history.get(meter_key, [])
+                        if isinstance(point, dict) and point.get("date")
+                    }
+                )
+                if by_day:
+                    history[meter_key] = [by_day[day] for day in sorted(by_day)]
+
         for meter_key in current_meter_keys:
             history.setdefault(meter_key, [])
 
@@ -390,7 +482,7 @@ class BrunataOnlineClient:
             {
                 "grant_type": "refresh_token",
                 "client_id": CLIENT_ID,
-                "scope": f"{CLIENT_ID} offline_access",
+                "scope": OAUTH_SCOPE,
                 "refresh_token": refresh_token,
             },
         )
@@ -441,91 +533,64 @@ class BrunataOnlineClient:
 
         for attempt in range(1, AUTH_MAX_ATTEMPTS + 1):
             try:
-                code_verifier = secrets.token_hex(28)
+                # Match the browser app; Brunata uses a long hex PKCE verifier.
+                code_verifier = secrets.token_hex(48)
+                code_challenge = _pkce_s256_challenge(code_verifier)
 
                 with requests.Session() as session:
                     session.headers.update(DEFAULT_HEADERS)
 
+                    # 1. Load the Keycloak login page. This sets the
+                    #    AUTH_SESSION_ID / KC_RESTART cookies that the
+                    #    credential POST below depends on.
                     authorize_params = {
                         "client_id": CLIENT_ID,
                         "redirect_uri": REDIRECT_URI,
-                        "scope": f"{CLIENT_ID} offline_access",
+                        "scope": OAUTH_SCOPE,
                         "response_type": "code",
-                        "code_challenge": code_verifier,
-                        "code_challenge_method": "plain",
+                        "code_challenge": code_challenge,
+                        "code_challenge_method": "S256",
                     }
 
-                    req_code = session.get(
-                        f"{AUTH_BASE_URL}/authorize",
+                    login_page = session.get(
+                        KEYCLOAK_AUTH_URL,
                         params=authorize_params,
                         timeout=AUTH_REQUEST_TIMEOUT,
                     )
-                    req_code.raise_for_status()
+                    login_page.raise_for_status()
 
-                    tx = _extract_transaction_id(str(req_code.url), req_code.text)
-                    csrf = _extract_csrf_token(req_code)
+                    # 2. The login form posts to a one-time
+                    #    login-actions/authenticate URL carrying
+                    #    session_code / execution / tab_id.
+                    form_action = _extract_login_form_action(login_page.text)
+                    _validate_credential_post_url(form_action)
 
-                    self_asserted = session.post(
-                        f"{AUTHN_URL}/SelfAsserted",
-                        params={"tx": tx, "p": OAUTH2_PROFILE},
+                    # 3. Submit credentials. On success Keycloak answers with a
+                    #    302 to redirect_uri?code=...; on failure it re-renders
+                    #    the login page with an inline error message.
+                    login = session.post(
+                        form_action,
                         data={
-                            "request_type": "RESPONSE",
-                            "logonIdentifier": self._username,
+                            "username": self._username,
                             "password": self._password,
+                            "credentialId": "",
                         },
                         headers={
-                            "Referer": str(req_code.url),
-                            "X-Csrf-Token": csrf,
-                            "X-Requested-With": "XMLHttpRequest",
-                            "Origin": (
-                                f"{urllib.parse.urlparse(str(req_code.url)).scheme}://"
-                                f"{urllib.parse.urlparse(str(req_code.url)).netloc}"
-                            ),
+                            "Referer": str(login_page.url),
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "Origin": BASE_URL,
                         },
                         allow_redirects=False,
                         timeout=AUTH_REQUEST_TIMEOUT,
                     )
-                    if self_asserted.status_code >= 400:
-                        error_text = _extract_b2c_error_text(self_asserted.text)
+                    if login.status_code not in {301, 302, 303, 307, 308}:
+                        error_text = _extract_keycloak_error_text(login.text)
                         raise BrunataAuthError(
                             error_text
-                            or f"Credential submit failed ({self_asserted.status_code})"
+                            or f"Credential submit failed ({login.status_code})"
                         )
 
-                    try:
-                        payload = self_asserted.json()
-                    except ValueError:
-                        payload = {}
-                    if isinstance(payload, dict):
-                        status = str(payload.get("status", ""))
-                        if status and status not in {"200", "201"}:
-                            error_text = _extract_b2c_error_text(str(payload)) or str(
-                                payload.get("message") or ""
-                            )
-                            raise BrunataAuthError(
-                                error_text
-                                or f"Credential submit returned status {status}"
-                            )
-
-                    confirmed = session.get(
-                        f"{AUTHN_URL}/api/CombinedSigninAndSignup/confirmed",
-                        params={
-                            "rememberMe": "false",
-                            "csrf_token": csrf,
-                            "tx": tx,
-                            "p": OAUTH2_PROFILE,
-                        },
-                        allow_redirects=False,
-                        timeout=AUTH_REQUEST_TIMEOUT,
-                    )
-                    if confirmed.status_code >= 400:
-                        error_text = _extract_b2c_error_text(confirmed.text)
-                        raise BrunataAuthError(
-                            error_text
-                            or f"Signin confirmation failed ({confirmed.status_code})"
-                        )
-
-                    redirect_location = _extract_location_url(confirmed)
+                    redirect_location = login.headers.get("Location", "")
                     parsed = urllib.parse.urlparse(redirect_location)
                     code = (urllib.parse.parse_qs(parsed.query).get("code") or [None])[
                         0
@@ -533,39 +598,32 @@ class BrunataOnlineClient:
                     if not code:
                         raise BrunataAuthError("Authorization code missing in redirect")
 
-                    token_payloads = (
-                        {
-                            "client_id": CLIENT_ID,
-                            "code_verifier": code_verifier,
-                            "code": code,
+                    # 4. Exchange the code for tokens at the Brunata auth service.
+                    token_payload = {
+                        "client_id": CLIENT_ID,
+                        "redirect_uri": REDIRECT_URI,
+                        "scope": OAUTH_SCOPE,
+                        "code": code,
+                        "grant_type": "authorization_code",
+                        "code_verifier": code_verifier,
+                    }
+                    resp = session.post(
+                        f"{AUTH_BASE_URL}/oauth/token",
+                        data=token_payload,
+                        headers={
+                            "Accept": "application/json, text/plain, */*",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "User-Agent": DEFAULT_HEADERS["User-Agent"],
+                            "Referer": REDIRECT_URI,
                         },
-                        {
-                            "grant_type": "authorization_code",
-                            "client_id": CLIENT_ID,
-                            "redirect_uri": REDIRECT_URI,
-                            "scope": f"{CLIENT_ID} offline_access",
-                            "code_verifier": code_verifier,
-                            "code": code,
-                        },
+                        timeout=AUTH_REQUEST_TIMEOUT,
                     )
+                    if resp.status_code < 400:
+                        return resp.json()
 
-                    token_error: str | None = None
-                    for payload in token_payloads:
-                        resp = session.post(
-                            f"{AUTH_BASE_URL}/oauth/token",
-                            data=payload,
-                            headers={
-                                "Accept": "application/json, text/plain, */*",
-                                "Content-Type": "application/x-www-form-urlencoded",
-                                "User-Agent": DEFAULT_HEADERS["User-Agent"],
-                            },
-                            timeout=AUTH_REQUEST_TIMEOUT,
-                        )
-                        if resp.status_code < 400:
-                            return resp.json()
-                        token_error = f"{resp.status_code}: {resp.text[:300]}"
-
-                    raise BrunataAuthError(f"Token exchange failed ({token_error})")
+                    raise BrunataAuthError(
+                        f"Token exchange failed ({resp.status_code}: {resp.text[:300]})"
+                    )
             except BrunataAuthError:
                 raise
             except requests.RequestException as err:
@@ -613,6 +671,45 @@ class BrunataOnlineClient:
             if isinstance(reading, dict) and reading.get("value") is not None:
                 count += 1
         return count
+
+    @classmethod
+    def _apply_history_fallbacks(
+        cls,
+        rows: list[dict[str, Any]],
+        history: dict[str, list[dict[str, Any]]],
+    ) -> None:
+        """Fill missing current readings from the newest historical total.
+
+        Normalizing the payload here keeps transmitter replacement handling out
+        of Home Assistant's entity layer and avoids changing sensor.py, which is
+        frequently updated independently.
+        """
+        for row in rows:
+            reading = row.get("reading")
+            if (
+                isinstance(reading, dict)
+                and _to_float(reading.get("value")) is not None
+            ):
+                continue
+
+            points = history.get(cls._meter_history_key(row))
+            if not isinstance(points, list):
+                continue
+            fallback = None
+            for point in reversed(points):
+                if not isinstance(point, dict):
+                    continue
+                fallback = _to_float(point.get("value"))
+                if fallback is not None:
+                    break
+            if fallback is None:
+                continue
+
+            if not isinstance(reading, dict):
+                reading = {}
+                row["reading"] = reading
+            reading["value"] = fallback
+            reading["historicalFallback"] = True
 
     @staticmethod
     def _meter_history_key(row: dict[str, Any]) -> str:
@@ -668,97 +765,80 @@ def _to_int(value: Any, default: int) -> int:
 
 
 def _to_float(value: Any) -> float | None:
+    number = parse_finite_number(value)
+    return float(number) if number is not None else None
+
+
+def _to_date(value: Any) -> date | None:
+    """Parse the date portion of a Brunata timestamp."""
     if value is None:
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        text = value.strip().replace(" ", "")
-        if not text:
-            return None
-        if "," in text and "." in text:
-            if text.rfind(",") > text.rfind("."):
-                text = text.replace(".", "").replace(",", ".")
-            else:
-                text = text.replace(",", "")
-        elif "," in text:
-            text = text.replace(",", ".")
-        try:
-            return float(text)
-        except ValueError:
-            return None
-    return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
 
 
-def _extract_transaction_id(page_url: str, page_html: str) -> str:
-    parsed = urllib.parse.urlparse(page_url)
-    qs = urllib.parse.parse_qs(parsed.query)
-    for key in ("tx", "transId", "transactionId"):
-        val = (qs.get(key) or [None])[0]
-        if val:
-            return str(val)
+def _pkce_s256_challenge(code_verifier: str) -> str:
+    digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
+
+def _extract_login_form_action(page_html: str) -> str:
+    """Return the Keycloak login form action URL.
+
+    The Keycloak login template posts credentials to a one-time
+    ``login-actions/authenticate`` URL carrying ``session_code`` /
+    ``execution`` / ``tab_id`` query parameters.
+    """
     patterns = (
-        r'"transId"\s*:\s*"([^"]+)"',
-        r"'transId'\s*:\s*'([^']+)'",
-        r"\btransId\b\s*[:=]\s*\"([^\"]+)\"",
-        r"\btransId\b\s*[:=]\s*'([^']+)'",
-        r'"tx"\s*:\s*"([^"]+)"',
-        r"'tx'\s*:\s*'([^']+)'",
+        r'<form[^>]*\bid="kc-form-login"[^>]*\baction="([^"]+)"',
+        r'action="([^"]*login-actions/authenticate[^"]*)"',
     )
     for pattern in patterns:
-        match = re.search(pattern, page_html)
+        match = re.search(pattern, page_html, flags=re.IGNORECASE)
         if match:
-            return str(match.group(1))
+            return html.unescape(match.group(1))
 
-    raise BrunataAuthError("Could not extract transaction id (tx/transId)")
-
-
-def _extract_csrf_token(response: requests.Response) -> str:
-    token = response.cookies.get("x-ms-cpim-csrf")
-    if token:
-        return str(token)
-
-    patterns = (
-        r'name="csrf_token"\s+value="([^"]+)"',
-        r'"csrf"\s*:\s*"([^"]+)"',
-        r'"csrfToken"\s*:\s*"([^"]+)"',
-    )
-    for pattern in patterns:
-        match = re.search(pattern, response.text)
-        if match:
-            return str(match.group(1))
-
-    raise BrunataAuthError("Could not extract CSRF token")
+    raise BrunataAuthError("Could not locate Keycloak login form")
 
 
-def _extract_location_url(response: requests.Response) -> str:
-    location = response.headers.get("Location")
-    if location:
-        return location
-
-    for pattern in (
-        r"""location\.href\s*=\s*["']([^"']+)["']""",
-        r"""url=([^"'>\s]+)""",
+def _validate_credential_post_url(url: str) -> None:
+    """Reject a login form that could send credentials outside Brunata."""
+    parsed = urllib.parse.urlparse(url)
+    expected = urllib.parse.urlparse(BASE_URL)
+    try:
+        port = parsed.port
+    except ValueError as err:
+        raise BrunataAuthError(
+            "Keycloak returned an unsafe credential form URL"
+        ) from err
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != expected.hostname
+        or port not in {None, 443}
+        or not parsed.path.startswith("/iam/realms/online-prod/login-actions/")
     ):
-        match = re.search(pattern, response.text, flags=re.IGNORECASE)
-        if match:
-            return str(match.group(1))
-
-    raise BrunataAuthError("Auth redirect location missing")
+        raise BrunataAuthError("Keycloak returned an unsafe credential form URL")
 
 
-def _extract_b2c_error_text(payload: str) -> str | None:
+def _extract_keycloak_error_text(page_html: str) -> str | None:
+    """Extract the inline error from a re-rendered Keycloak login page."""
     patterns = (
-        r"(AADB2C\d+:[^\r\n<]+)",
-        r'"message"\s*:\s*"([^"]+)"',
-        r'"userMessage"\s*:\s*"([^"]+)"',
-        r'"error_description"\s*:\s*"([^"]+)"',
+        r'class="[^"]*kc-feedback-text[^"]*"[^>]*>(.*?)</span>',
+        r'class="[^"]*alert-error[^"]*"[^>]*>(.*?)</div>',
+        r'id="input-error[^"]*"[^>]*>(.*?)<',
     )
     for pattern in patterns:
-        match = re.search(pattern, payload, flags=re.IGNORECASE)
+        match = re.search(pattern, page_html, flags=re.IGNORECASE | re.DOTALL)
         if match:
-            return str(match.group(1)).strip()
+            text = re.sub(r"<[^>]+>", " ", match.group(1))
+            text = re.sub(r"\s+", " ", html.unescape(text)).strip()
+            if text:
+                return text
     return None
 
 

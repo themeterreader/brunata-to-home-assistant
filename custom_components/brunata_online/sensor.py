@@ -19,6 +19,8 @@ from homeassistant.util import dt as dt_util
 
 from . import BrunataDataCoordinator
 from .const import DOMAIN
+from .identity import aggregate_device_identifier, aggregate_unique_id
+from .number import parse_finite_number
 
 WATER_CONSUMPTION_WINDOWS_DAYS: tuple[int, ...] = (1, 7, 14, 30)
 HEATING_CONSUMPTION_WINDOWS_DAYS: tuple[int, ...] = (30,)
@@ -111,27 +113,7 @@ def _heating_format(medium: str, native_unit: str | None) -> str | None:
 
 def _normalize_reading_value(value: Any) -> float | int | None:
     """Normalize Brunata reading values to numeric values for statistics."""
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return value
-    if isinstance(value, str):
-        text = value.strip().replace(" ", "")
-        if not text:
-            return None
-        if "," in text and "." in text:
-            if text.rfind(",") > text.rfind("."):
-                text = text.replace(".", "").replace(",", ".")
-            else:
-                text = text.replace(",", "")
-        elif "," in text:
-            # Brunata may return decimal-comma values for water readings.
-            text = text.replace(",", ".")
-        try:
-            return float(text)
-        except ValueError:
-            return None
-    return None
+    return parse_finite_number(value, preserve_integer=True)
 
 
 def _parse_reading_datetime(value: Any) -> datetime | None:
@@ -221,17 +203,32 @@ def _history_points_for_meter(
     return [point for point in points if isinstance(point, dict)]
 
 
-def _history_delta(points: list[dict[str, Any]]) -> float | None:
-    if len(points) < 2:
-        return None
-    first_value = _normalize_reading_value(points[0].get("value"))
-    last_value = _normalize_reading_value(points[-1].get("value"))
-    if first_value is None or last_value is None:
-        return None
-    delta = float(last_value) - float(first_value)
-    if delta < 0:
-        return None
-    return round(delta, 3)
+def _latest_history_value(points: list[dict[str, Any]]) -> float | int | None:
+    """Return the newest usable cumulative value from meter history."""
+    for point in reversed(points):
+        value = _normalize_reading_value(point.get("value"))
+        if value is not None:
+            return value
+    return None
+
+
+def _current_or_history_value(
+    coordinator_data: dict[str, Any] | None, row: dict[str, Any]
+) -> float | int | None:
+    """Return the current reading, falling back to the last historical total.
+
+    Brunata can leave the current reading empty for a dismounted transmitter.
+    Its final value still forms the baseline of the physical meter total after a
+    replacement transmitter starts reporting the subsequent consumption.
+    """
+    reading = row.get("reading") if isinstance(row.get("reading"), dict) else {}
+    current_value = _normalize_reading_value(reading.get("value"))
+    if current_value is not None:
+        return current_value
+
+    meter_key = _row_key(row)
+    points = _history_points_for_meter(coordinator_data, meter_key)
+    return _latest_history_value(points)
 
 
 def _window_label(days: int) -> str:
@@ -339,14 +336,17 @@ def _rows_for_mediums(
     return result
 
 
-def _sum_current_values(rows: list[dict[str, Any]]) -> float | None:
+def _sum_current_values(
+    coordinator_data: dict[str, Any] | None, rows: list[dict[str, Any]]
+) -> float | None:
     total = 0.0
     count = 0
     for row in rows:
-        reading = row.get("reading") if isinstance(row.get("reading"), dict) else {}
-        value = _normalize_reading_value(reading.get("value"))
+        value = _current_or_history_value(coordinator_data, row)
         if value is None:
-            continue
+            # A partial cumulative total would look like a counter reset and
+            # count the returning meter again in long-term statistics.
+            return None
         total += float(value)
         count += 1
     if count == 0:
@@ -452,6 +452,21 @@ async def async_setup_entry(
                     )
                 )
 
+        heating_rows = [
+            row
+            for row in _rows_for_mediums(coordinator.data, {"heating"})
+            if _unit_from_code(
+                (row.get("meter") or {}).get("unit")
+                if isinstance(row.get("meter"), dict)
+                else None
+            )
+            == "kWh"
+        ]
+        heating_token = "aggregate|heating_energy_total|total"
+        if heating_rows and heating_token not in known_sensors:
+            known_sensors.add(heating_token)
+            new_entities.append(BrunataAggregateHeatingEnergySensor(coordinator))
+
         if new_entities:
             async_add_entities(new_entities)
 
@@ -478,7 +493,6 @@ class BrunataMeterSensor(CoordinatorEntity[BrunataDataCoordinator], SensorEntity
         self._meter_identifier = str(
             meter.get("meterId") or meter_key[0] or meter_no or meter_key[1]
         )
-        self._meter_no = str(meter_no or self._meter_identifier)
         self._meter_serial = str(
             meter.get("serialNumber")
             or meter.get("serialNo")
@@ -525,8 +539,7 @@ class BrunataMeterSensor(CoordinatorEntity[BrunataDataCoordinator], SensorEntity
         row = self._current_row
         if not row:
             return None
-        reading = row.get("reading") if isinstance(row.get("reading"), dict) else {}
-        return _normalize_reading_value(reading.get("value"))
+        return _current_or_history_value(self.coordinator.data, row)
 
     @property
     def native_unit_of_measurement(self) -> str | None:
@@ -734,7 +747,16 @@ class BrunataLastDaysConsumptionSensor(BrunataMeterSensor):
 
     @property
     def state_class(self) -> SensorStateClass | None:
+        if _is_heating_medium(self._meter_medium) and self._native_unit == "kWh":
+            return SensorStateClass.TOTAL
         return SensorStateClass.MEASUREMENT
+
+    @property
+    def device_class(self) -> SensorDeviceClass | None:
+        # Rolling window values are period deltas, not monotonic totals.
+        if _is_heating_medium(self._meter_medium) and self._native_unit == "kWh":
+            return SensorDeviceClass.ENERGY
+        return None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -775,6 +797,7 @@ class _BrunataAggregateWaterBase(
         super().__init__(coordinator)
         self._scope_key = scope_key
         self._mediums = mediums
+        self._entry_id = coordinator.config_entry.entry_id
 
     @property
     def _rows(self) -> list[dict[str, Any]]:
@@ -795,7 +818,7 @@ class _BrunataAggregateWaterBase(
     @property
     def device_info(self) -> DeviceInfo:
         return DeviceInfo(
-            identifiers={(DOMAIN, f"aggregate_{self._scope_key}")},
+            identifiers={aggregate_device_identifier(self._entry_id, self._scope_key)},
             manufacturer="Brunata",
             model="Virtual aggregate",
             name=f"Brunata {self._scope_label} aggregate",
@@ -824,12 +847,12 @@ class BrunataAggregateWaterTotalSensor(_BrunataAggregateWaterBase):
         mediums: set[str],
     ) -> None:
         super().__init__(coordinator, scope_key, mediums)
-        self._attr_unique_id = f"{DOMAIN}_{scope_key}"
+        self._attr_unique_id = aggregate_unique_id(self._entry_id, scope_key)
         self._attr_name = f"Brunata {self._scope_label} total"
 
     @property
     def native_value(self):
-        return _sum_current_values(self._rows)
+        return _sum_current_values(self.coordinator.data, self._rows)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -852,7 +875,9 @@ class BrunataAggregateWaterLastDaysSensor(_BrunataAggregateWaterBase):
     ) -> None:
         super().__init__(coordinator, scope_key, mediums)
         self._window_days = window_days
-        self._attr_unique_id = f"{DOMAIN}_{scope_key}_last_{window_days}_days"
+        self._attr_unique_id = aggregate_unique_id(
+            self._entry_id, scope_key, window_days
+        )
         self._attr_name = (
             f"Brunata {self._scope_label} last {_window_label(window_days)}"
         )
@@ -860,6 +885,11 @@ class BrunataAggregateWaterLastDaysSensor(_BrunataAggregateWaterBase):
     @property
     def native_value(self):
         return _sum_window_deltas(self.coordinator.data, self._rows, self._window_days)
+
+    @property
+    def device_class(self) -> SensorDeviceClass | None:
+        # Aggregate rolling windows are period deltas, not cumulative totals.
+        return None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -871,3 +901,61 @@ class BrunataAggregateWaterLastDaysSensor(_BrunataAggregateWaterBase):
             }
         )
         return attrs
+
+
+class BrunataAggregateHeatingEnergySensor(
+    CoordinatorEntity[BrunataDataCoordinator], SensorEntity
+):
+    """Aggregate cumulative kWh for Home Assistant's Energy dashboard."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Brunata heating energy total"
+    _attr_native_unit_of_measurement = "kWh"
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+
+    def __init__(self, coordinator: BrunataDataCoordinator) -> None:
+        super().__init__(coordinator)
+        self._entry_id = coordinator.config_entry.entry_id
+        self._attr_unique_id = aggregate_unique_id(
+            self._entry_id, "heating_energy_total"
+        )
+
+    @property
+    def _rows(self) -> list[dict[str, Any]]:
+        return [
+            row
+            for row in _rows_for_mediums(self.coordinator.data, {"heating"})
+            if _unit_from_code(
+                (row.get("meter") or {}).get("unit")
+                if isinstance(row.get("meter"), dict)
+                else None
+            )
+            == "kWh"
+        ]
+
+    @property
+    def available(self) -> bool:
+        return super().available and bool(self._rows)
+
+    @property
+    def native_value(self):
+        return _sum_current_values(self.coordinator.data, self._rows)
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={
+                aggregate_device_identifier(self._entry_id, "heating_energy_total")
+            },
+            manufacturer="Brunata",
+            model="Virtual aggregate",
+            name="Brunata heating energy aggregate",
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {
+            "source_meter_count": len(self._rows),
+            "recommended_for_energy_dashboard": True,
+        }
